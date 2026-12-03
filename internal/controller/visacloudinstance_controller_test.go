@@ -497,7 +497,7 @@ var _ = ginkgo.Describe("VISACloudInstance Controller", func() {
 			gomega.Expect(inst.Status.Error.Code).To(gomega.Equal(errCodePodScheduling))
 			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal("0/1 nodes available: insufficient memory"))
 
-			// 2. Container waiting state
+			// 2. Container waiting state (hard container failure => StateError even if the pod is not Failed)
 			pod.Status.Conditions = nil
 			pod.Status.ContainerStatuses = []corev1.ContainerStatus{
 				{
@@ -518,9 +518,10 @@ var _ = ginkgo.Describe("VISACloudInstance Controller", func() {
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 			gomega.Expect(k8sClient.Get(ctx, typeNamespacedName, inst)).To(gomega.Succeed())
+			gomega.Expect(inst.Status.State).To(gomega.Equal(cloudproviderv1.StateError))
 			gomega.Expect(inst.Status.Error.Message).To(gomega.Equal("Back-off pulling image"))
 			gomega.Expect(inst.Status.Error.Code).To(gomega.Equal(errCodeImagePull))
-			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal("Back-off pulling image"))
+			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal("ImagePullBackOff: Back-off pulling image"))
 
 			// 3. Container terminated state
 			pod.Status.ContainerStatuses = []corev1.ContainerStatus{
@@ -542,9 +543,10 @@ var _ = ginkgo.Describe("VISACloudInstance Controller", func() {
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 			gomega.Expect(k8sClient.Get(ctx, typeNamespacedName, inst)).To(gomega.Succeed())
+			gomega.Expect(inst.Status.State).To(gomega.Equal(cloudproviderv1.StateError))
 			gomega.Expect(inst.Status.Error.Message).To(gomega.Equal("Container killed due to OOM"))
 			gomega.Expect(inst.Status.Error.Code).To(gomega.Equal(errCodeOOMKilled))
-			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal("Container killed due to OOM"))
+			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal("OOMKilled, exit code 0: Container killed due to OOM"))
 
 			// 4. Pod in PodFailed phase
 			pod.Status.ContainerStatuses = nil
@@ -576,7 +578,7 @@ var _ = ginkgo.Describe("VISACloudInstance Controller", func() {
 			gomega.Expect(k8sClient.Get(ctx, typeNamespacedName, inst)).To(gomega.Succeed())
 			gomega.Expect(inst.Status.Error.Message).To(gomega.Equal("Evicted"))
 			gomega.Expect(inst.Status.Error.Code).To(gomega.Equal(errCodePodEvicted))
-			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal(""))
+			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal("Evicted"))
 
 			// 6. Pod in PodFailed phase without reason/message
 			pod.Status.Reason = ""
@@ -592,7 +594,8 @@ var _ = ginkgo.Describe("VISACloudInstance Controller", func() {
 			gomega.Expect(inst.Status.Error.Code).To(gomega.Equal(errCodePodFailed))
 			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal(""))
 
-			// 7. Pod in PodSucceeded phase
+			// 7. Pod in PodSucceeded phase while desired state is Active:
+			// State is Error and a synthetic "unexpected exit" error is reported.
 			pod.Status.Phase = corev1.PodSucceeded
 			gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())
 
@@ -603,7 +606,8 @@ var _ = ginkgo.Describe("VISACloudInstance Controller", func() {
 
 			gomega.Expect(k8sClient.Get(ctx, typeNamespacedName, inst)).To(gomega.Succeed())
 			gomega.Expect(inst.Status.State).To(gomega.Equal(cloudproviderv1.StateError))
-			gomega.Expect(inst.Status.Error).To(gomega.Equal(cloudproviderv1.VISACloudInstanceStatusError{}))
+			gomega.Expect(inst.Status.Error.Code).To(gomega.Equal(errCodePodSucceeded))
+			gomega.Expect(inst.Status.Error.Message).To(gomega.ContainSubstring("exited unexpectedly"))
 
 			// 8. DesiredState STOPPED with Pod still Pending (StateStopping)
 			inst.Spec.DesiredState = cloudproviderv1.DesiredStateStopped
@@ -641,11 +645,15 @@ var _ = ginkgo.Describe("VISACloudInstance Controller", func() {
 			}
 			inst.Spec.DesiredState = cloudproviderv1.DesiredStateActive
 			_ = controllerReconciler.syncStatusFromPod(ctx, inst, pod)
+			gomega.Expect(inst.Status.State).To(gomega.Equal(cloudproviderv1.StateError))
 			gomega.Expect(inst.Status.Error.Code).To(gomega.Equal(errCodeCrashLoopBackOff))
 			gomega.Expect(inst.Status.Error.Message).To(gomega.Equal("CrashLoopBackOff"))
-			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal(""))
+			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal("CrashLoopBackOff"))
 
 			// 12. Container waiting with ignored reasons
+			// Status().Patch overwrites the in-memory object with the server's copy, so the
+			// in-memory DesiredState set in step 11 was reverted to STOPPED (persisted in step 8).
+			inst.Spec.DesiredState = cloudproviderv1.DesiredStateActive
 			pod.Status.ContainerStatuses = []corev1.ContainerStatus{
 				{
 					Name: "primary",
@@ -657,6 +665,7 @@ var _ = ginkgo.Describe("VISACloudInstance Controller", func() {
 				},
 			}
 			_ = controllerReconciler.syncStatusFromPod(ctx, inst, pod)
+			gomega.Expect(inst.Status.State).To(gomega.Equal(cloudproviderv1.StateStarting))
 			gomega.Expect(inst.Status.Error).To(gomega.Equal(cloudproviderv1.VISACloudInstanceStatusError{}))
 
 			// 13. Container terminated with reason only (empty message)
@@ -673,7 +682,7 @@ var _ = ginkgo.Describe("VISACloudInstance Controller", func() {
 			_ = controllerReconciler.syncStatusFromPod(ctx, inst, pod)
 			gomega.Expect(inst.Status.Error.Code).To(gomega.Equal(errCodeContainerError))
 			gomega.Expect(inst.Status.Error.Message).To(gomega.Equal("Error"))
-			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal(""))
+			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal("Error, exit code 0"))
 
 			// 14. PodScheduled condition false without message
 			pod.Status.ContainerStatuses = nil
@@ -718,6 +727,112 @@ var _ = ginkgo.Describe("VISACloudInstance Controller", func() {
 			_ = controllerReconciler.syncStatusWithoutPod(ctx, inst)
 			gomega.Expect(inst.Status.State).To(gomega.Equal(cloudproviderv1.StateDeleting))
 			inst.DeletionTimestamp = nil
+		})
+
+		ginkgo.It("should report Error and hide the address when a container crash-loops in a Running pod", func() {
+			podKey := types.NamespacedName{
+				Namespace: resourceNamespace,
+				Name:      resourceName + "-runtime",
+			}
+
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: typeNamespacedName,
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			pod := &corev1.Pod{}
+			gomega.Expect(k8sClient.Get(ctx, podKey, pod)).To(gomega.Succeed())
+
+			ginkgo.By("simulating a Running pod whose primary container is in CrashLoopBackOff")
+			pod.Status.Phase = corev1.PodRunning
+			pod.Status.PodIP = "10.244.0.20"
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+				{
+					Name: "primary",
+					State: corev1.ContainerState{
+						Waiting: &corev1.ContainerStateWaiting{
+							Reason:  "CrashLoopBackOff",
+							Message: "back-off 5m0s restarting failed container",
+						},
+					},
+				},
+			}
+			gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())
+
+			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: typeNamespacedName,
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			inst := &cloudproviderv1.VISACloudInstance{}
+			gomega.Expect(k8sClient.Get(ctx, typeNamespacedName, inst)).To(gomega.Succeed())
+			gomega.Expect(inst.Status.State).To(gomega.Equal(cloudproviderv1.StateError))
+			gomega.Expect(inst.Status.Address).To(gomega.BeNil())
+			gomega.Expect(inst.Status.Error.Code).To(gomega.Equal(errCodeCrashLoopBackOff))
+			gomega.Expect(inst.Status.Error.Message).To(gomega.Equal("back-off 5m0s restarting failed container"))
+			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal("CrashLoopBackOff: back-off 5m0s restarting failed container"))
+			readyCond := inst.Status.GetCondition(cloudproviderv1.Ready)
+			gomega.Expect(readyCond.Status).To(gomega.Equal(corev1.ConditionFalse))
+			gomega.Expect(readyCond.Reason).To(gomega.Equal("PodFailed"))
+
+			ginkgo.By("recovering once the container is running again")
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+				{
+					Name: "primary",
+					State: corev1.ContainerState{
+						Running: &corev1.ContainerStateRunning{},
+					},
+				},
+			}
+			gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())
+
+			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: typeNamespacedName,
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			gomega.Expect(k8sClient.Get(ctx, typeNamespacedName, inst)).To(gomega.Succeed())
+			gomega.Expect(inst.Status.State).To(gomega.Equal(cloudproviderv1.StateActive))
+			gomega.Expect(inst.Status.Address).NotTo(gomega.BeNil())
+			gomega.Expect(*inst.Status.Address).To(gomega.Equal("10.244.0.20"))
+			gomega.Expect(inst.Status.Error).To(gomega.Equal(cloudproviderv1.VISACloudInstanceStatusError{}))
+			gomega.Expect(inst.Status.GetCondition(cloudproviderv1.Ready).Status).To(gomega.Equal(corev1.ConditionTrue))
+		})
+
+		ginkgo.It("should keep a Pending unschedulable pod in Starting while reporting the error", func() {
+			podKey := types.NamespacedName{
+				Namespace: resourceNamespace,
+				Name:      resourceName + "-runtime",
+			}
+
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: typeNamespacedName,
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			pod := &corev1.Pod{}
+			gomega.Expect(k8sClient.Get(ctx, podKey, pod)).To(gomega.Succeed())
+			pod.Status.Phase = corev1.PodPending
+			pod.Status.Conditions = []corev1.PodCondition{
+				{
+					Type:    corev1.PodScheduled,
+					Status:  corev1.ConditionFalse,
+					Reason:  corev1.PodReasonUnschedulable,
+					Message: "0/1 nodes are available: insufficient memory",
+				},
+			}
+			gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())
+
+			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: typeNamespacedName,
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			inst := &cloudproviderv1.VISACloudInstance{}
+			gomega.Expect(k8sClient.Get(ctx, typeNamespacedName, inst)).To(gomega.Succeed())
+			gomega.Expect(inst.Status.State).To(gomega.Equal(cloudproviderv1.StateStarting))
+			gomega.Expect(inst.Status.Error.Code).To(gomega.Equal(errCodeUnschedulable))
+			gomega.Expect(inst.Status.Error.Details).To(gomega.Equal("Unschedulable: 0/1 nodes are available: insufficient memory"))
 		})
 
 		ginkgo.It("should clean up resources and remove finalizer when deleting", func() {
